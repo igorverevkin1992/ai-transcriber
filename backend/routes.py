@@ -9,6 +9,7 @@ from typing import List
 import aiofiles
 from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from slowapi import Limiter
 from slowapi.util import get_remote_address
 
@@ -121,6 +122,50 @@ async def delete_project(pid: str):
     return {"status": "deleted", "id": pid}
 
 
+class VoiceEnrollRequest(BaseModel):
+    speaker_id: str
+    name: str
+    role: str = "guest"  # "host" — интервьюер (в т.ч. «АЗК»), "guest" — прочие
+
+
+@router.post("/projects/{pid}/voices")
+@limiter.limit("60/minute")
+async def enroll_voice(request: Request, pid: str, body: VoiceEnrollRequest):
+    """Запомнить голос спикера проекта в библиотеке голосов (узнаётся в новых файлах)."""
+    from backend import voice_library
+    proj = projects_db.get(pid)
+    if not proj:
+        raise HTTPException(status_code=404, detail="Проект не найден")
+    embedding = (proj.get("speaker_embeddings") or {}).get(body.speaker_id)
+    if not embedding:
+        raise HTTPException(
+            status_code=400,
+            detail="Для этого спикера нет голосового отпечатка (проект обработан "
+                   "до появления библиотеки голосов или без диаризации pyannote)",
+        )
+    try:
+        saved = voice_library.enroll(body.name, embedding, body.role)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    logger.info("Голос запомнен: %s (%s) из проекта %s", saved["name"], saved["role"], pid[:8])
+    return saved
+
+
+@router.get("/voices")
+async def list_voices():
+    """Список голосов библиотеки (без эмбеддингов)."""
+    from backend import voice_library
+    return voice_library.summary()
+
+
+@router.delete("/voices/{name}")
+async def delete_voice(name: str):
+    from backend import voice_library
+    if not voice_library.remove(name):
+        raise HTTPException(status_code=404, detail="Голос не найден")
+    return {"status": "deleted", "name": name}
+
+
 @router.post("/projects/{pid}/resume")
 @limiter.limit("30/minute")
 async def resume_project_endpoint(request: Request, pid: str):
@@ -179,14 +224,14 @@ async def upload_file(
 ):
     """Загружает один файл с локальной машины и запускает обработку.
 
-    engine: 'whisper' (бесплатно, локально) или 'speechkit' (облако, диаризация)
+    engine: 'whisper' / 'gigaam' (бесплатно, локально) или 'speechkit' (облако, диаризация)
     whisper_model: 'tiny', 'base', 'small', 'medium', 'large' (только для Whisper)
     passport: необязательный «паспорт съёмки» (.docx) с именами героев и их числом
     """
     if not file.filename:
         raise HTTPException(status_code=400, detail="Имя файла не указано")
 
-    valid_engines = {"whisper", "speechkit"}
+    valid_engines = {"whisper", "gigaam", "speechkit"}
     if engine not in valid_engines:
         raise HTTPException(status_code=400, detail=f"Неверный engine: {engine}. Допустимые: {', '.join(valid_engines)}")
 

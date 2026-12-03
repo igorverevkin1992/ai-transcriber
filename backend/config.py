@@ -150,6 +150,30 @@ TECH_BREAK_DOT = os.getenv("TECH_BREAK_DOT", "true").lower() in ("1", "true", "y
 TECH_BREAK_LEAD_SECONDS = float(os.getenv("TECH_BREAK_LEAD_SECONDS", "15") or "15")
 
 # beam_size: выше = точнее, но медленнее (рекомендуется 5-10)
+# --- Библиотека голосов постоянных участников (backend/voice_library.py) ---
+# Запомненные эмбеддинги голосов узнаются в новых файлах: имя и роль (host —
+# интервьюер) назначаются по голосу. Пустая библиотека — поведение прежнее.
+VOICE_LIBRARY_ENABLED = os.getenv("VOICE_LIBRARY_ENABLED", "true").lower() in ("1", "true", "yes")
+VOICE_LIBRARY_PATH = os.getenv("VOICE_LIBRARY_PATH", "voice_library.json")
+# Порог косинусного сходства эмбеддингов pyannote: ниже — «не узнан».
+VOICE_MATCH_THRESHOLD = float(os.getenv("VOICE_MATCH_THRESHOLD", "0.70") or "0.70")
+
+# Шумоподавление перед распознаванием (ffmpeg: срез гула < 80 Гц, спектральный
+# денойз afftdn, выравнивание громкости). Для уличных лайфов/ветра/шумных залов.
+# По умолчанию выкл.: на чистом студийном звуке фильтрация может слегка
+# навредить распознаванию. Диаризация и OCR работают с тем же аудио/видео.
+AUDIO_DENOISE = os.getenv("AUDIO_DENOISE", "false").lower() in ("1", "true", "yes")
+AUDIO_DENOISE_FILTER = os.getenv(
+    "AUDIO_DENOISE_FILTER", "highpass=f=80,afftdn=nf=-25,loudnorm=I=-18:TP=-2",
+)
+
+# --- GigaAM (engine=gigaam) ---
+# Модель Сбера для русской речи: текст сразу с пунктуацией (e2e-голова) и
+# пословными таймкодами, длинные файлы режутся встроенным VAD. Диаризация —
+# прежний pyannote. v4_rnnt точнее, v4_ctc быстрее.
+GIGAAM_MODEL = os.getenv("GIGAAM_MODEL", "v4_rnnt")
+GIGAAM_BATCH_SIZE = int(os.getenv("GIGAAM_BATCH_SIZE", "16") or "16")
+
 WHISPER_BEAM_SIZE = int(os.getenv("WHISPER_BEAM_SIZE", "5"))
 # Подсказка декодеру: контекст и стиль; имена спикеров из имени файла
 # добавляются автоматически (см. services._build_whisper_prompt)
@@ -236,6 +260,10 @@ LOCAL_LLM_MODEL = os.getenv("LOCAL_LLM_MODEL", "qwen3:14b")
 # отключаются (маркеры остаются «голыми»).
 LOCAL_LLM_VISION_MODEL = os.getenv("LOCAL_LLM_VISION_MODEL", "").strip()
 LOCAL_LLM_API_KEY = os.getenv("LOCAL_LLM_API_KEY", "ollama")
+
+# Строгий JSON-ответ Gemini (response_mime_type=application/json) для проходов,
+# ждущих JSON: правка границ, имена, паспорт, vision. Откат: env=false.
+GEMINI_JSON_MODE = os.getenv("GEMINI_JSON_MODE", "true").lower() in ("1", "true", "yes")
 
 # Таймаут одного HTTP-запроса к Gemini, секунды. Без него зависший сокет
 # (прокси-«чёрная дыра») держал вызов неограниченно: ретрай-петля _gemini_call

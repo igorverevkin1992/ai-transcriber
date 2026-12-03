@@ -28,6 +28,16 @@ interface Props {
 export const BatchVerification: React.FC<Props> = ({ projectIds, onDone, onError }) => {
   const [projects, setProjects] = useState<ProjectVerification[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rememberedVoices, setRememberedVoices] = useState<Set<string>>(new Set());
+
+  const rememberVoice = async (projectId: string, s: SpeakerData, role: 'host' | 'guest') => {
+    try {
+      await api.rememberVoice(projectId, s.id, s.name, role);
+      setRememberedVoices(prev => new Set(prev).add(`${projectId}:${s.id}`));
+    } catch (e) {
+      onError(e instanceof Error ? e.message : 'Не удалось запомнить голос');
+    }
+  };
   const [isExporting, setIsExporting] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
   const [hasEdits, setHasEdits] = useState(false);
@@ -275,6 +285,20 @@ export const BatchVerification: React.FC<Props> = ({ projectIds, onDone, onError
                       <span className="text-xs text-gray-400 w-16 text-right flex-shrink-0">
                         {Math.round(s.duration_sec)}с
                       </span>
+                      <select
+                        value=""
+                        onChange={e => {
+                          const role = e.target.value as 'host' | 'guest';
+                          if (role) rememberVoice(proj.project_id, s, role);
+                        }}
+                        aria-label={`Запомнить голос спикера ${s.id}`}
+                        title="Голос будет узнаваться в следующих файлах"
+                        className="text-xs border border-gray-200 rounded-md px-2 py-1.5 bg-white text-gray-600 flex-shrink-0"
+                      >
+                        <option value="">{rememberedVoices.has(`${proj.project_id}:${s.id}`) ? 'Голос запомнен ✓' : 'Запомнить голос…'}</option>
+                        <option value="guest">как гостя</option>
+                        <option value="host">как ведущего</option>
+                      </select>
                     </div>
                   ))}
                 </div>

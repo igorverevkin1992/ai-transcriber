@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,8 +17,12 @@ import requests
 
 from backend.config import (
     ABBR_TWO_LETTER,
+    AUDIO_DENOISE,
+    AUDIO_DENOISE_FILTER,
     DIARIZATION_MODEL,
     DIARIZATION_NUM_SPEAKERS,
+    GIGAAM_BATCH_SIZE,
+    GIGAAM_MODEL,
     HALLUCINATION_BLACKLIST,
     HF_TOKEN,
     INTERVIEWER_AUTODETECT,
@@ -53,6 +58,7 @@ from backend.config import (
     UNCLEAR_LOGPROB_THRESHOLD,
     UNNAMED_SPEAKER_AS_TECH,
     UNNAMED_SPEAKER_TECH_MAX_RATIO,
+    VOICE_LIBRARY_ENABLED,
     WHISPER_BEAM_SIZE,
     WHISPER_INITIAL_PROMPT,
     WORD_LEVEL_DIARIZATION,
@@ -835,6 +841,70 @@ def _drop_recognition_checkpoint(project_id: str):
         pass
 
 
+_gigaam_model = None
+_gigaam_model_key: tuple | None = None
+
+
+def _load_gigaam_model(model_name: str, device: str):
+    """Загрузить (с кэшем по имени и device) ASR-модель GigaAM."""
+    global _gigaam_model, _gigaam_model_key
+    key = (model_name, device)
+    if _gigaam_model is None or _gigaam_model_key != key:
+        import gigaam
+        # FP16-энкодер ускоряет только GPU; на CPU half-precision медленнее.
+        _gigaam_model = gigaam.load_model(
+            model_name, fp16_encoder=(device == "cuda"), device=device,
+        )
+        _gigaam_model_key = key
+    return _gigaam_model
+
+
+def _gigaam_transcribe(model, file_path, batch_size: int) -> dict:
+    """Распознать файл GigaAM → результат в формате whisperx ({"segments": …}).
+
+    Берётся e2e-голова (пунктуация и регистр — на них опираются сборка реплик
+    и разрезы по предложениям). Пословные таймкоды GigaAM заменяют шаг
+    wav2vec2-выравнивания; ключи слов — как у whisperx ("word"/"start"/"end"),
+    чтобы assign_word_speakers и пересегментация работали без изменений.
+    """
+    out = model.transcribe_longform(
+        str(file_path), word_timestamps=True, fr_batch_size=batch_size,
+    )
+    if isinstance(out, dict):
+        out = out.get("e2e") or next(iter(out.values()))
+    segments = []
+    for seg in out.segments:
+        text = (seg.text or "").strip()
+        if not text:
+            continue
+        words = [
+            {"word": w.text, "start": float(w.start), "end": float(w.end)}
+            for w in (seg.words or []) if (w.text or "").strip()
+        ]
+        segments.append({
+            "start": float(seg.start), "end": float(seg.end),
+            "text": text, "words": words,
+        })
+    return {"segments": segments}
+
+
+def _denoise_audio(project_id: str, file_path: Path) -> Path | None:
+    """Очищенная от шума 16-кГц моно-дорожка в TEMP_DIR; None — ffmpeg не справился
+    (тогда распознаётся исходник, задача не падает)."""
+    out = TEMP_DIR / f"{project_id}_denoised.wav"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(file_path), "-vn",
+           "-af", AUDIO_DENOISE_FILTER, "-ac", "1", "-ar", "16000", str(out)]
+    try:
+        subprocess.run(cmd, check=True, capture_output=True, timeout=3600)
+    except (subprocess.SubprocessError, OSError) as e:
+        logger.warning("[%s] Шумоподавление не выполнено (%s) — распознаётся исходный звук",
+                       project_id[:8], e)
+        out.unlink(missing_ok=True)
+        return None
+    logger.info("[%s] Шумоподавление применено (%s)", project_id[:8], AUDIO_DENOISE_FILTER)
+    return out
+
+
 def _transcribe_with_whisperx(
     project_id: str,
     file_path,
@@ -842,29 +912,71 @@ def _transcribe_with_whisperx(
     initial_prompt: str | None = None,
     original_filename: str | None = None,
     passport: dict | None = None,
+    asr_backend: str = "whisper",
+    _denoised: bool = False,
 ) -> list[dict]:
-    """Распознавание через WhisperX: транскрипция + alignment + диаризация pyannote.
+    """Распознавание + диаризация pyannote.
 
+    ``asr_backend``: "whisper" — WhisperX (транскрипция + wav2vec2-выравнивание);
+    "gigaam" — GigaAM-v4 (пословные таймкоды сразу, выравнивание не нужно).
+    Диаризация и сборка сегментов — общие.
     Возвращает сегменты с channel_tag = speaker label (нормализованный: "0", "1", ...).
     """
-    global _whisperx_model, _whisperx_model_name, _whisperx_ct2_cuda_broken
-    global _whisperx_align_model, _whisperx_align_meta, _whisperx_diarize_pipeline
-
     file_path = Path(file_path)
     if not file_path.exists():
         raise RuntimeError(f"Файл не найден: {file_path}")
     if file_path.stat().st_size == 0:
         raise RuntimeError(f"Файл пустой (0 байт): {file_path}")
 
+    if AUDIO_DENOISE and not _denoised:
+        denoised = _denoise_audio(project_id, file_path)
+        if denoised is not None:
+            try:
+                return _transcribe_with_whisperx(
+                    project_id, denoised, model_name, initial_prompt,
+                    original_filename, passport, asr_backend, _denoised=True,
+                )
+            finally:
+                denoised.unlink(missing_ok=True)
+
     device = _detect_device()
     file_size_mb = file_path.stat().st_size // (1024 * 1024)
-    logger.info("[%s] WhisperX: файл %s (%d МБ, модель: %s, device: %s)...",
-                project_id[:8], file_path.name, file_size_mb, model_name, device)
+    logger.info("[%s] %s: файл %s (%d МБ, модель: %s, device: %s)...",
+                project_id[:8], "GigaAM" if asr_backend == "gigaam" else "WhisperX",
+                file_path.name, file_size_mb,
+                GIGAAM_MODEL if asr_backend == "gigaam" else model_name, device)
 
     # Транскрипция (CTranslate2). Если CUDA-рантайм CTranslate2 уже ломался —
     # сразу на CPU. Иначе пробуем GPU и при CUDA-сбое откатываемся на CPU
     # (alignment и диаризация на torch остаются на GPU).
     transcribe_device = "cpu" if _whisperx_ct2_cuda_broken else device
+    if asr_backend == "gigaam":
+        _set_stage(project_id, "Распознавание речи (GigaAM)…", 5)
+        with _whisper_lock:
+            audio = whisperx.load_audio(str(file_path))
+            audio_seconds = len(audio) / 16000.0
+            logger.info("[%s] Длительность аудио: %.1f мин", project_id[:8], audio_seconds / 60)
+            gmodel = _load_gigaam_model(GIGAAM_MODEL, device)
+            with _stage_timer(project_id, f"транскрипция GigaAM {GIGAAM_MODEL}", audio_seconds):
+                result = _gigaam_transcribe(gmodel, file_path, GIGAAM_BATCH_SIZE)
+        logger.info("[%s] GigaAM: транскрипция завершена, %d сегментов",
+                    project_id[:8], len(result["segments"]))
+    else:
+        result, audio, audio_seconds = _whisper_transcribe_and_align(
+            project_id, file_path, model_name, initial_prompt, device, transcribe_device,
+        )
+
+    _set_stage(project_id, "Определение говорящих (диаризация)…", 65)
+    return _diarize_and_build_segments(
+        project_id, result, audio, audio_seconds, device, original_filename, passport,
+        initial_prompt=initial_prompt,
+    )
+
+
+def _whisper_transcribe_and_align(project_id, file_path, model_name, initial_prompt,
+                                  device, transcribe_device):
+    """WhisperX: транскрипция + wav2vec2-выравнивание. → (result, audio, seconds)."""
+    global _whisperx_ct2_cuda_broken, _whisperx_align_model, _whisperx_align_meta
     _set_stage(project_id, "Распознавание речи (Whisper)…", 5)
     lock_wait_t0 = time.time()
     with _whisper_lock:
@@ -911,9 +1023,38 @@ def _transcribe_with_whisperx(
             audio, device, return_char_alignments=False,
         )
     logger.info("[%s] WhisperX: alignment завершён", project_id[:8])
+    return result, audio, audio_seconds
 
-    _set_stage(project_id, "Определение говорящих (диаризация)…", 65)
 
+def _accepts_kwarg(fn, name: str) -> bool:
+    """Принимает ли вызываемый объект именованный аргумент (по сигнатуре)."""
+    target = fn if inspect.isfunction(fn) or inspect.ismethod(fn) else getattr(fn, "__call__", fn)
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind == p.VAR_KEYWORD for p in params.values())
+
+
+def _store_speaker_embeddings(project_id: str, embeddings) -> None:
+    """Сохранить голосовые эмбеддинги кластеров в проект (id как у сегментов)."""
+    if not embeddings:
+        return
+    clean = {}
+    for label, vec in dict(embeddings).items():
+        try:
+            clean[_normalize_speaker_id(label)] = [float(x) for x in vec]
+        except (TypeError, ValueError):
+            continue
+    if clean:
+        projects_db.update_field(project_id, "speaker_embeddings", clean, persist=True)
+
+
+def _diarize_and_build_segments(project_id, result, audio, audio_seconds, device,
+                                original_filename, passport,
+                                initial_prompt: str | None = None) -> list[dict]:
+    """Диаризация pyannote + сборка сегментов (общая для Whisper и GigaAM)."""
+    global _whisperx_diarize_pipeline
     with _whisper_lock:
         if _whisperx_diarize_pipeline is None:
             hf_token = HF_TOKEN
@@ -986,9 +1127,16 @@ def _transcribe_with_whisperx(
             diarize_kwargs["max_speakers"] = names_n + 1
             logger.info("[%s] Диаризация: хинт %d-%d спикеров из имени файла",
                         project_id[:8], names_n, names_n + 1)
+        want_embeddings = VOICE_LIBRARY_ENABLED and _accepts_kwarg(
+            _whisperx_diarize_pipeline, "return_embeddings")
         with _stage_timer(project_id, "диаризация", audio_seconds):
             try:
-                diarize_segments = _whisperx_diarize_pipeline(audio, **diarize_kwargs)
+                if want_embeddings:
+                    diarize_segments, embeddings = _whisperx_diarize_pipeline(
+                        audio, return_embeddings=True, **diarize_kwargs)
+                    _store_speaker_embeddings(project_id, embeddings)
+                else:
+                    diarize_segments = _whisperx_diarize_pipeline(audio, **diarize_kwargs)
                 result = _get_assign_word_speakers()(diarize_segments, result)
                 logger.info("[%s] WhisperX: диаризация завершена", project_id[:8])
             except Exception as e:
@@ -1206,10 +1354,12 @@ def _map_participants_to_voices(
     host_name: str | None,
     appearance_order: list[str],
     question_shares: dict[str, float],
+    preassigned: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Сопоставить паспортных участников («Снимаются») диаризованным голосам.
 
-    Приоритет улик: валидированное обращение из диалога («Яна» ↔ «Батыршина
+    Приоритет улик: голос из библиотеки (``preassigned``, только имена из
+    списка участников) → валидированное обращение из диалога («Яна» ↔ «Батыршина
     Яна») → участник-ведущий к голосу с максимальной долей вопросов → остаток
     по порядку первого появления. Возвращает {voice_id: полное имя}.
     """
@@ -1217,11 +1367,17 @@ def _map_participants_to_voices(
 
     remaining = list(participants)
     mapping: dict[str, str] = {}
+    for vid, name in (preassigned or {}).items():
+        if name in remaining:
+            mapping[vid] = name
+            remaining.remove(name)
 
     # 1) По обращениям в диалоге.
     for vid in appearance_order:
         if not remaining:
             break
+        if vid in mapping:
+            continue
         dlg = infer_name_for_speaker(raw_segments, vid)
         if not dlg:
             continue
@@ -1512,10 +1668,33 @@ def _process_recognition_result(project_id: str, segments: list[dict], original_
             logger.info("[%s] Интервьюер определён автоматически: %s → %s",
                         project_id[:8], interviewer_id, INTERVIEWER_LABEL)
 
+    # Библиотека голосов: узнанный по голосу человек — самая надёжная улика
+    # (сильнее порядка имён в файле и эвристик по вопросам/обращениям).
+    voice_matches: dict[str, dict] = {}
+    if VOICE_LIBRARY_ENABLED:
+        embeddings = (projects_db.get(project_id) or {}).get("speaker_embeddings") or {}
+        if embeddings:
+            from backend.voice_library import match as match_voices
+            voice_matches = {sid: m for sid, m in match_voices(embeddings).items()
+                             if sid in speaker_durations}
+            if voice_matches:
+                logger.info("[%s] Узнаны голоса: %s", project_id[:8],
+                            {sid: f"{m['name']} ({m['score']})" for sid, m in voice_matches.items()})
+                warnings.append("Узнаны по голосу: " + ", ".join(
+                    sorted({m["name"] for m in voice_matches.values()})) + ".")
+    voice_host = next((sid for sid, m in voice_matches.items() if m["role"] == "host"), None)
+    if voice_host is not None:
+        interviewer_id = voice_host
+
     # Имена из файла назначаем ГОСТЯМ по порядку появления (интервьюер исключён).
     # При паспортных участниках слепой порядок не годится — их сопоставит
     # выделенный маппинг после правки границ (по обращениям/роли/появлению).
-    guest_order = [s for s in first_appearance_order(speech_events) if s != interviewer_id]
+    voice_guests = {sid: m["name"] for sid, m in voice_matches.items() if sid != interviewer_id}
+    guest_order = [s for s in first_appearance_order(speech_events)
+                   if s != interviewer_id and s not in voice_guests]
+    if not passport_participants and voice_guests and file_names:
+        # Имена, уже узнанные по голосу, не раздаём остальным голосам по порядку.
+        file_names = [n for n in file_names if n not in set(voice_guests.values())]
     expected_guests = len(speaker_durations) - (1 if interviewer_id is not None else 0)
     if not passport_participants and file_names and len(file_names) != expected_guests:
         logger.warning(
@@ -1527,6 +1706,8 @@ def _process_recognition_result(project_id: str, segments: list[dict], original_
     else:
         guest_names = {voice_id: file_names[i] for i, voice_id in enumerate(guest_order) if i < len(file_names)}
     filename_named = set(guest_names)
+    if not passport_participants:
+        guest_names.update(voice_guests)
 
     # Гостям без имени из имени файла определяем имя по диалогу (как к ним
     # обращаются). Имена из имени файла/паспорта приоритетнее — заполняем
@@ -1560,6 +1741,8 @@ def _process_recognition_result(project_id: str, segments: list[dict], original_
                         {v: inferred[v] for v in unnamed_guests if v in inferred})
 
     interviewer_display = INTERVIEWER_LABEL
+    if voice_host is not None:
+        interviewer_display = voice_matches[voice_host]["name"]
 
     # Gemini-правка границ на уровне СЫРЫХ ASR-событий (гранулярность ≈
     # предложение): чинит и целиком перепутанные реплики, и — главное —
@@ -1595,6 +1778,7 @@ def _process_recognition_result(project_id: str, segments: list[dict], original_
             raw_segments, passport_participants, passport_host_name,
             [s for s in first_appearance_order(speech_events)],
             question_shares,
+            preassigned={sid: m["name"] for sid, m in voice_matches.items()},
         )
         guest_names.update(mapping)
         if interviewer_id is not None and interviewer_id in mapping:
@@ -1640,7 +1824,7 @@ def _process_recognition_result(project_id: str, segments: list[dict], original_
     # При паспортных участниках имя уже полное из маппинга выше.
     if (interviewer_id is not None and INTERVIEWER_NAME_FROM_DIALOGUE
             and SPEAKER_NAME_AUTODETECT and not passport_participants
-            and interviewer_id not in guest_names):
+            and voice_host is None and interviewer_id not in guest_names):
         dialogue_name = infer_name_for_speaker(raw_segments, interviewer_id)
         if dialogue_name:
             interviewer_display = dialogue_name
@@ -1874,6 +2058,7 @@ def process_uploaded_file_task(
     """Фоновая задача для локально загруженного файла.
 
     engine='whisper': файл -> Whisper (без конвертации, бесплатно)
+    engine='gigaam': файл -> GigaAM-v4 + pyannote (локально, точнее на русском)
     engine='speechkit': файл -> OPUS -> gRPC v3 (диаризация, платно)
     """
     local_audio_path = TEMP_DIR / f"{project_id}.opus"
@@ -1894,7 +2079,7 @@ def process_uploaded_file_task(
 
         # Чекпоинт от предыдущей (упавшей в постобработке) попытки: распознавание
         # уже сделано — не гонять Whisper/диаризацию заново на авторетрае.
-        model_key = whisper_model if engine == "whisper" else "speechkit"
+        model_key = {"whisper": whisper_model, "gigaam": f"gigaam-{GIGAAM_MODEL}"}.get(engine, "speechkit")
         segments = _load_recognition_checkpoint(project_id, engine, model_key, original_filename)
         if segments is not None:
             projects_db.update_status(project_id, ProjectStatusEnum.TRANSCRIBING)
@@ -1919,6 +2104,20 @@ def process_uploaded_file_task(
                     project_id, local_video_path, whisper_model,
                     initial_prompt=initial_prompt,
                 )
+            _save_recognition_checkpoint(project_id, engine, model_key, original_filename, segments)
+        elif engine == "gigaam":
+            projects_db.update_status(project_id, ProjectStatusEnum.TRANSCRIBING)
+            projects_db.update_field(project_id, "progress_percent", None)
+            if not WHISPERX_AVAILABLE:
+                raise RuntimeError("Движок GigaAM использует диаризацию whisperx/pyannote — "
+                                   "установите whisperx (pip install -r requirements.txt)")
+            logger.info("[%s] GigaAM (с диаризацией): модель %s", project_id[:8], GIGAAM_MODEL)
+            segments = _transcribe_with_whisperx(
+                project_id, local_video_path,
+                original_filename=original_filename,
+                passport=passport_data,
+                asr_backend="gigaam",
+            )
             _save_recognition_checkpoint(project_id, engine, model_key, original_filename, segments)
         else:
             projects_db.update_status(project_id, ProjectStatusEnum.CONVERTING)

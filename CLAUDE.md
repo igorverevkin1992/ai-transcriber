@@ -3,7 +3,7 @@
 ## Stack
 - **Backend**: Python 3.11+ / FastAPI / SQLite (via `backend/store.py`)
 - **Frontend**: React 18 / TypeScript / Vite / Tailwind CSS 4
-- **Speech**: faster-whisper (local, INT8/CUDA) + Yandex SpeechKit v3 gRPC
+- **Speech**: GigaAM-v4 (local, recommended for Russian) / faster-whisper via whisperx (local, INT8/CUDA) + pyannote diarization; Yandex SpeechKit v3 gRPC (cloud)
 - **Export**: python-docx with SMPTE timecodes
 - **Deploy**: Docker multi-stage (Dockerfile) + docker-compose
 
@@ -19,6 +19,9 @@ backend/
   models.py          # Pydantic models, ProjectStatusEnum
   utils.py           # Filename parsing, timecode math, FPS detection
   docx_export.py     # DOCX generation with speaker mapping
+  voice_library.py   # Recurring-voice library (speaker embeddings → names/roles)
+  eval_reference.py  # AI-vs-reference DOCX comparison (WER, speakers, timecodes)
+scripts/eval_reference.py  # CLI for the above
 App.tsx              # React root — view routing, batch state
 components/          # BatchUploadForm, BatchProgress, VerificationDashboard, etc.
 services/api.ts      # Fetch wrapper with auth headers
@@ -41,6 +44,10 @@ docker compose --profile dev up   # dev: separate Vite dev server
 ```
 
 ## Key env vars
+- **Engines** (`engine` form field in `/batch/upload`, chosen in the UI): `gigaam` — **GigaAM-v4** (Sber, MIT; average WER ~6% vs ~16% for Whisper large-v3 on Russian, ~240M params so several times faster on CPU); `whisper` — whisperx; `speechkit` — cloud. GigaAM runs `transcribe_longform` (built-in VAD, e2e head = punctuation + case, native word timestamps — the wav2vec2 alignment step is skipped), then the SAME pyannote diarization/resegmentation path as Whisper (`_diarize_and_build_segments`). No Whisper-style prompt/glossary in ASR — rely on `GLOSSARY_REPLACEMENTS` and the Gemini/local-LLM polish. Installed from GitHub (PyPI `gigaam` is a stale 0.1.0). `GIGAAM_MODEL` (default `v4_rnnt`; `v4_ctc` faster), `GIGAAM_BATCH_SIZE` (16). Recognition checkpoint key: `gigaam-<model>`.
+- `AUDIO_DENOISE` / `AUDIO_DENOISE_FILTER` — ffmpeg pre-filter before ASR+diarization for street lifes/wind/noisy halls (default false — on clean studio audio filtering can slightly hurt ASR; filter: `highpass=f=80,afftdn=nf=-25,loudnorm=I=-18:TP=-2`). Failure → original audio, never fails the task. `_denoise_audio` in `backend/services.py`.
+- `VOICE_LIBRARY_ENABLED` / `VOICE_LIBRARY_PATH` / `VOICE_MATCH_THRESHOLD` — **recurring-voice library** (default true / `voice_library.json` / 0.70). Diarization requests per-cluster embeddings (`return_embeddings=True`, whisperx ≥3.8) and stores them on the project (`speaker_embeddings`). In the batch verification UI each speaker has «Запомнить голос… → как гостя / как ведущего» (`POST /api/v1/projects/{pid}/voices`, `GET /api/v1/voices`, `DELETE /api/v1/voices/{name}`); up to 10 samples per person. In new files clusters are matched by cosine similarity (greedy one-to-one, best sample per person): a `host` match becomes the interviewer (enroll an off-camera author as «АЗК» to keep the АЗК label), guest matches override filename-order names and pre-seed passport-participant mapping. Priority: passport participants ≥ voice ≥ filename ≥ dialogue. Empty library → behavior unchanged. UI warning «Узнаны по голосу: …». Projects processed before this feature have no embeddings (400 on enroll).
+- `GEMINI_JSON_MODE` — strict JSON responses (`response_mime_type=application/json`) for the JSON passes: boundary windows, tail-question recheck, name inference, passport extraction, vision (default true). Removes preamble/half-JSON failures. Local LLM mode ignores it (OpenAI `json_object` can't return the arrays these passes need).
 - `YANDEX_API_KEY` — SpeechKit (optional, only for cloud engine)
 - `API_KEY` / `VITE_API_KEY` — API auth (optional, disabled if unset)
 - `MAX_CONCURRENT_TASKS` — parallel transcriptions (default: 2; set **1 on CPU-only machines** — two concurrent Whisper runs starve each other)
@@ -66,7 +73,7 @@ docker compose --profile dev up   # dev: separate Vite dev server
 - `SPEAKER_NAME_AUTODETECT` — when the filename carries no guest names, auto-derive each guest's name from how they are addressed in the dialogue («Олег Александрович, …», а с ф14 и одиночные имена «Светлана, …») and replace the generic `Спикер N` label (default: true). Uses Gemini when `GEMINI_API_KEY` is set (`gemini_infer_speaker_names` in `backend/postprocess.py`), otherwise a deterministic vocative heuristic (`infer_speaker_names_by_vocative` in `backend/diarization_post.py`). **Every Gemini-proposed name is deterministically validated** by `is_direct_address` — the name must occur as a comma-delimited direct address in ANOTHER speaker's reply with this speaker answering next; names that only appear in third person («Лена Николаевна, дочка Веры Ефремовны, вышла…» — ф14 leak) are rejected (appositive guard: word after the name's comma is a kinship/role noun; sentence-initial verb-like words are filtered by ending). Filename names take precedence, BUT if a validated dialogue address contradicts the filename name (no word overlap — ф14: file named after the show's subject «Канаева Евгения» while the guest is addressed «Светлана») the dialogue name wins with a UI warning; passport names are never overridden. Detected name+patronymic abbreviates to initials (`Олег Александрович`→`ОА`); filename «Фамилия Имя» keeps the single-letter surname abbreviation.
 - `INTERVIEWER_NAME_FROM_DIALOGUE` — name the interviewer from a validated dialogue address (default: true). ф14: the guest says «Такой сложный вопрос, Яна, задаёшь» → the host is labeled «Яна» (and joins the legend) instead of `АЗК`; АЗК remains for hosts whose name is never spoken (ф4). Logic: `infer_name_for_speaker` (`backend/diarization_post.py`).
 - `SPEECHKIT_LITERATURE_TEXT` — SpeechKit literary mode (default: false, better for interviews)
-- **`LOCAL_LLM_BASE_URL`** — run ALL semantic passes on a **local LLM** instead of cloud Gemini (zero API cost). Any OpenAI-compatible endpoint: Ollama (`http://localhost:11434/v1`), llama.cpp `--api`, vLLM, LM Studio. `LOCAL_LLM_MODEL` (default `qwen3:14b`) is used for every pass (`GEMINI_MODEL_SMART` is ignored); `<think>…</think>` blocks of reasoning models are stripped. `LOCAL_LLM_VISION_MODEL` (e.g. `qwen2.5vl:7b`) enables tech-moment vision descriptions locally — empty means vision soft-degrades to bare markers. `LOCAL_LLM_API_KEY` for servers that require one. Retries/timeouts reuse the Gemini settings; the startup health-check pings the local server. Practical only with a GPU — on CPU a 14B model is minutes per call.
+- **`LOCAL_LLM_BASE_URL`** — run ALL semantic passes on a **local LLM** instead of cloud Gemini (zero API cost). Any OpenAI-compatible endpoint: Ollama (`http://localhost:11434/v1`), llama.cpp `--api`, vLLM, LM Studio. `LOCAL_LLM_MODEL` (default `qwen3:14b`) is used for every pass (`GEMINI_MODEL_SMART` is ignored); `<think>…</think>` blocks of reasoning models are stripped. `LOCAL_LLM_VISION_MODEL` (e.g. `qwen2.5vl:7b`) enables tech-moment vision descriptions locally — empty means vision soft-degrades to bare markers. `LOCAL_LLM_API_KEY` for servers that require one. Retries/timeouts reuse the Gemini settings; the startup health-check pings the local server. Practical only with a GPU — on CPU a 14B model is minutes per call. Recommended (Dec 2026): 24 GB GPU → `qwen3:32b` (Q4) for best smart-pass quality; 12–16 GB → `qwen3:14b` or a Gemma 4 12B; Russian-native alternative **GigaChat 3.1 10B** (MIT). Pick by running `scripts/eval_reference.py` on your reference pairs.
 - `GEMINI_MODEL` — Gemini model for text polishing (default: gemini-3.5-flash)
 - `GEMINI_MODEL_SMART` — stronger Gemini model for the "smart" passes only (speaker-boundary correction, tech-moment detection, name inference, passport extraction) where dialogue reasoning matters; polish stays on the cheap `GEMINI_MODEL`. Empty (default) → same as `GEMINI_MODEL`. The ID must exist for the user's API key: a 404 (`models/X is not found`) triggers an automatic per-call fallback to `GEMINI_MODEL` (the broken ID is remembered in `_broken_models` and never retried), and the startup health-check logs the list of available models (`_list_available_models`) so the user can pick a valid pro ID from the log.
 - `GEMINI_HEALTHCHECK` — one test Gemini call at server startup (default: true). A failing client (bad key, unsupported proxy like socks4) previously degraded ALL semantic passes silently — no tech markers, no polish, no boundary fixes, with nothing in the UI. Now: startup logs "Gemini доступен"/"Gemini НЕДОСТУПЕН: <reason>", `postprocess_segments` adds a UI-visible warning when the client is unavailable, each pass logs a summary (polish batches OK, tech fragments flagged, boundary turns reassigned), and `correct_speaker_boundaries` reports its failure reason into `warnings`.
@@ -95,6 +102,13 @@ pip install -r requirements-dev.txt   # pytest/httpx/ruff (not in prod image)
 pytest tests/ -v
 npx tsc --noEmit --skipLibCheck       # TS type check
 ```
+
+## Evaluating against references
+```bash
+python scripts/eval_reference.py ai.docx эталон.docx          # one pair
+python scripts/eval_reference.py --dir refs/                    # pairs name.docx + name_эталон.docx
+```
+Reports text WER (case/ё/punctuation/inline-TC insensitive), share of words attributed to the right speaker (labels matched by co-occurrence, e.g. AI «КЕ» ↔ reference «БЯ»), turn-start timecode offset stats (median/max/±2 s share) and turn/marker counts. Use it before/after any model or prompt change.
 
 ## Architecture notes
 - `ProjectStore` keeps all data in a dict for fast reads; SQLite persists on status changes and results. `progress_percent` and `status_detail` are memory-only (too frequent for disk). `status_detail` (sub-stage: Whisper / alignment / diarization / postprocess / «Повтор N/M…») overrides `status_label` in the status endpoints, so the UI shows where a long task actually is without frontend changes.

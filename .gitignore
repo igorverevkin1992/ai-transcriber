@@ -34,3 +34,6 @@ completed_docx/
 *.db.backup
 # SQLite backups
 projects.db.backup*
+
+# Библиотека голосов (рабочие данные, эмбеддинги)
+voice_library.json

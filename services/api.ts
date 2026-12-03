@@ -228,6 +228,18 @@ export const api = {
     }
   },
 
+  rememberVoice: async (projectId: string, speakerId: string, name: string, role: 'host' | 'guest'): Promise<void> => {
+    const response = await fetch(`${API_BASE_URL}/projects/${projectId}/voices`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ speaker_id: speakerId, name, role }),
+    });
+    if (!response.ok) {
+      const errorBody = await response.json().catch(() => ({}));
+      throw new Error(errorBody.detail || 'Не удалось запомнить голос');
+    }
+  },
+
   preloadWhisperModel: async (model: string = 'medium'): Promise<void> => {
     const formData = new FormData();
     formData.append('model', model);

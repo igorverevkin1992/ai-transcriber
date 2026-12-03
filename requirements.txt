@@ -12,6 +12,9 @@ grpcio==1.80.0
 yandexcloud==0.382.0
 faster-whisper==1.2.1
 whisperx==3.8.6
+# GigaAM-v4 (Сбер, MIT) — движок engine=gigaam: русская речь, WER ~6% против
+# ~16% у Whisper large-v3. На PyPI лежит устаревшая 0.1.0 — ставим с GitHub.
+gigaam @ git+https://github.com/salute-developers/GigaAM@e9bbf2e773eedd217c6f0d3b89b9728c41332b7d
 google-genai==2.10.0
 psutil==7.2.2
 prometheus-client==0.25.0

@@ -265,7 +265,7 @@ def _vision_generate(contents: list) -> str | None:
     if not pp._gemini_ready():
         return None
     response = pp._gemini_client.models.generate_content(
-        model=GEMINI_MODEL, contents=contents, config={"temperature": 0.0},
+        model=GEMINI_MODEL, contents=contents, config=pp._gen_config(json_mode=True),
     )
     return response.text
 

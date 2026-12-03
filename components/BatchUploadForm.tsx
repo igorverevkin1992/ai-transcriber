@@ -1,7 +1,7 @@
 import React, { useState, useRef } from 'react';
-import { UploadCloud, Link as LinkIcon, AlertCircle, X, Cpu, Cloud, ChevronDown, ChevronUp, FileText, Paperclip } from 'lucide-react';
+import { UploadCloud, Link as LinkIcon, AlertCircle, X, Cpu, Cloud, Sparkles, ChevronDown, ChevronUp, FileText, Paperclip } from 'lucide-react';
 
-export type EngineType = 'whisper' | 'speechkit';
+export type EngineType = 'whisper' | 'gigaam' | 'speechkit';
 export type WhisperModel = 'small' | 'medium' | 'large';
 
 /** Паспорта съёмки, привязанные к видеофайлам по ключу `${name}_${size}`. */
@@ -184,7 +184,7 @@ export const BatchUploadForm: React.FC<Props> = ({ onStartBatch, onUploadLink })
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} ГБ`;
   };
 
-  const engineSummary = engine === 'whisper' ? `Whisper (${whisperModel})` : 'SpeechKit';
+  const engineSummary = engine === 'whisper' ? `Whisper (${whisperModel})` : engine === 'gigaam' ? 'GigaAM-v4' : 'SpeechKit';
 
   return (
     <div className="flex flex-col h-full overflow-y-auto">
@@ -352,7 +352,24 @@ export const BatchUploadForm: React.FC<Props> = ({ onStartBatch, onUploadLink })
                   <div className="mt-3 p-4 border border-gray-200 rounded-lg bg-gray-50 space-y-4">
                     <div>
                       <label className="block text-sm font-medium text-gray-700 mb-2">Движок распознавания</label>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setEngine('gigaam')}
+                          className={`flex items-center gap-3 p-3 rounded-lg border-2 text-left transition-colors ${
+                            engine === 'gigaam'
+                              ? 'border-purple-500 bg-purple-50'
+                              : 'border-gray-200 hover:border-gray-300'
+                          }`}
+                        >
+                          <Sparkles className={`w-5 h-5 flex-shrink-0 ${engine === 'gigaam' ? 'text-purple-600' : 'text-gray-400'}`} />
+                          <div>
+                            <div className={`text-sm font-semibold ${engine === 'gigaam' ? 'text-purple-900' : 'text-gray-700'}`}>
+                              GigaAM-v4
+                            </div>
+                            <div className="text-xs text-gray-500">Точнее на русском, локально</div>
+                          </div>
+                        </button>
                         <button
                           type="button"
                           onClick={() => setEngine('whisper')}

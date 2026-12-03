@@ -1101,3 +1101,193 @@ class TestParticipantsMapping:
             segs, ["Иванов Иван", "Петров Пётр"], None, ["0", "1"], {},
         )
         assert mapping == {"0": "Иванов Иван", "1": "Петров Пётр"}
+
+
+class TestGigaAMEngine:
+    class _W:
+        def __init__(self, text, start, end):
+            self.text, self.start, self.end = text, start, end
+
+    class _Seg:
+        def __init__(self, text, start, end, words):
+            self.text, self.start, self.end, self.words = text, start, end, words
+
+    class _Res:
+        def __init__(self, segments):
+            self.segments = segments
+
+    def _fake_model(self):
+        W, Seg, Res = self._W, self._Seg, self._Res
+
+        class Model:
+            def __init__(self):
+                self.kwargs = None
+
+            def transcribe_longform(self, path, **kw):
+                self.kwargs = kw
+                e2e = Res([
+                    Seg("Привет, как дела?", 0.0, 1.5,
+                        [W("Привет,", 0.0, 0.5), W("как", 0.6, 0.8), W("дела?", 0.9, 1.4)]),
+                    Seg("   ", 2.0, 2.1, []),
+                    Seg("Хорошо.", 3.0, 3.6, [W("Хорошо.", 3.0, 3.5)]),
+                ])
+                raw = Res([Seg("привет как дела", 0.0, 1.5, None)])
+                return {"e2e": e2e, "raw": raw}
+        return Model()
+
+    def test_result_in_whisperx_format(self):
+        model = self._fake_model()
+        res = services._gigaam_transcribe(model, "a.wav", 8)
+        assert model.kwargs["word_timestamps"] is True
+        assert model.kwargs["fr_batch_size"] == 8
+        # e2e-голова (пунктуация), пустой сегмент отброшен
+        assert [s["text"] for s in res["segments"]] == ["Привет, как дела?", "Хорошо."]
+        assert res["segments"][0]["words"][0] == {"word": "Привет,", "start": 0.0, "end": 0.5}
+        assert res["segments"][1]["start"] == 3.0
+
+    def test_single_head_result(self):
+        model = self._fake_model()
+        orig = model.transcribe_longform
+        model.transcribe_longform = lambda path, **kw: orig(path, **kw)["e2e"]
+        res = services._gigaam_transcribe(model, "a.wav", 4)
+        assert len(res["segments"]) == 2
+
+    def test_task_routes_to_gigaam(self, fresh_store, monkeypatch):
+        import time as _time
+        store, temp_dir, _ = fresh_store
+        store.create("gg1", {"id": "gg1", "status": ProjectStatusEnum.QUEUED,
+                             "created_at": _time.time()})
+        video = temp_dir / "gg1_video.wmv"
+        video.write_bytes(b"x")
+        seen = {}
+
+        def fake_transcribe(pid, path, model_name="medium", **kw):
+            seen.update(kw)
+            return [_seg("0", "Вопрос?", 0, 1000), _seg("1", "Ответ.", 1000, 3000)]
+
+        monkeypatch.setattr(services, "WHISPERX_AVAILABLE", True)
+        monkeypatch.setattr(services, "_transcribe_with_whisperx", fake_transcribe)
+        monkeypatch.setattr(services, "OCR_TIMECODE", False)
+        import backend.postprocess as pp
+        monkeypatch.setattr(pp, "postprocess_segments",
+                            lambda segments, **kw: segments)
+        services.process_uploaded_file_task("gg1", video, "f.wmv", engine="gigaam")
+        assert seen["asr_backend"] == "gigaam"
+        assert store["gg1"]["status"] == ProjectStatusEnum.COMPLETED
+
+    def test_upload_accepts_gigaam(self):
+        import inspect
+
+        import backend.routes as routes
+        assert '"gigaam"' in inspect.getsource(routes)
+
+
+class TestAudioDenoise:
+    def test_denoise_success_and_failure(self, fresh_store, monkeypatch, tmp_path):
+        import subprocess as sp
+        calls = []
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            Path(cmd[-1]).write_bytes(b"wav")
+            return sp.CompletedProcess(cmd, 0)
+
+        monkeypatch.setattr(services.subprocess, "run", fake_run)
+        src = tmp_path / "in.wmv"
+        src.write_bytes(b"x")
+        out = services._denoise_audio("dn1", src)
+        assert out is not None and out.exists()
+        assert "-af" in calls[0] and "16000" in calls[0]
+
+        def boom(cmd, **kw):
+            raise sp.CalledProcessError(1, cmd)
+
+        monkeypatch.setattr(services.subprocess, "run", boom)
+        assert services._denoise_audio("dn2", src) is None
+
+    def test_transcribe_uses_denoised_and_cleans_up(self, fresh_store, monkeypatch, tmp_path):
+        _, temp_dir, _ = fresh_store
+        src = tmp_path / "in.wmv"
+        src.write_bytes(b"x")
+        denoised = temp_dir / "dn3_denoised.wav"
+        monkeypatch.setattr(services, "AUDIO_DENOISE", True)
+        monkeypatch.setattr(services, "_denoise_audio",
+                            lambda pid, p: (denoised.write_bytes(b"w"), denoised)[1])
+        seen = []
+        orig = services._transcribe_with_whisperx
+
+        def spy(pid, path, *a, **kw):
+            seen.append(Path(path).name)
+            if kw.get("_denoised"):
+                return []
+            return orig(pid, path, *a, **kw)
+
+        monkeypatch.setattr(services, "_transcribe_with_whisperx", spy)
+        assert services._transcribe_with_whisperx("dn3", src) == []
+        assert seen == ["in.wmv", "dn3_denoised.wav"]
+        assert not denoised.exists()
+
+
+class TestGeminiJsonMode:
+    def test_json_config(self, monkeypatch):
+        import backend.postprocess as pp
+        monkeypatch.setattr(pp, "GEMINI_JSON_MODE", True)
+        assert pp._gen_config(True)["response_mime_type"] == "application/json"
+        assert "response_mime_type" not in pp._gen_config(False)
+        monkeypatch.setattr(pp, "GEMINI_JSON_MODE", False)
+        assert "response_mime_type" not in pp._gen_config(True)
+
+    def test_boundary_pass_requests_json(self, monkeypatch):
+        import backend.postprocess as pp
+        modes = []
+        monkeypatch.setattr(pp, "_gemini_call",
+                            lambda p, model=None, json_mode=False: modes.append(json_mode) or "[]")
+        pp.correct_speaker_boundaries(
+            [{"speaker": "0", "text": "Вопрос?"}, {"speaker": "1", "text": "Ответ."}],
+            speaker_labels={"0": "А", "1": "Б"}, interviewer_id="0",
+        )
+        assert modes and all(modes)
+
+
+class TestGigaAMEndToEnd:
+    def test_gigaam_path_through_diarization(self, fresh_store, monkeypatch, tmp_path):
+        import types
+        store, _, _ = fresh_store
+        store.create("ge1", {"id": "ge1", "status": ProjectStatusEnum.TRANSCRIBING,
+                             "created_at": 1.0})
+        src = tmp_path / "in.wmv"
+        src.write_bytes(b"x")
+
+        fake_wx = types.SimpleNamespace(load_audio=lambda path: [0.0] * 16000 * 4)
+        monkeypatch.setattr(services, "whisperx", fake_wx)
+        monkeypatch.setattr(services, "_detect_device", lambda: "cpu")
+        monkeypatch.setattr(services, "_load_gigaam_model", lambda name, dev: object())
+        monkeypatch.setattr(services, "_gigaam_transcribe", lambda m, p, b: {"segments": [
+            {"start": 0.0, "end": 1.0, "text": "Как дела?",
+             "words": [{"word": "Как", "start": 0.0, "end": 0.4},
+                       {"word": "дела?", "start": 0.5, "end": 1.0}]},
+            {"start": 1.5, "end": 3.0, "text": "Хорошо, спасибо.",
+             "words": [{"word": "Хорошо,", "start": 1.5, "end": 2.2},
+                       {"word": "спасибо.", "start": 2.3, "end": 3.0}]},
+        ]})
+
+        class FakePipeline:
+            def __call__(self, audio, return_embeddings=False, **kw):
+                return ("df", {"SPEAKER_00": [1.0, 0.0], "SPEAKER_01": [0.0, 1.0]})
+
+        def fake_assign(df, result):
+            for i, seg in enumerate(result["segments"]):
+                seg["speaker"] = f"SPEAKER_0{i}"
+                for w in seg["words"]:
+                    w["speaker"] = seg["speaker"]
+            return result
+
+        monkeypatch.setattr(services, "_whisperx_diarize_pipeline", FakePipeline())
+        monkeypatch.setattr(services, "_get_assign_word_speakers", lambda: fake_assign)
+        monkeypatch.setattr(services, "_cleanup_gpu_memory", lambda: None)
+
+        segs = services._transcribe_with_whisperx("ge1", src, asr_backend="gigaam")
+        assert [s["text"] for s in segs] == ["Как дела?", "Хорошо, спасибо."]
+        assert [s["channel_tag"] for s in segs] == ["0", "1"]
+        assert segs[1]["words"][0]["start_ms"] == 1500
+        assert store["ge1"]["speaker_embeddings"] == {"0": [1.0, 0.0], "1": [0.0, 1.0]}

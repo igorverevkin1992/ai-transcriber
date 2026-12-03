@@ -17,7 +17,7 @@ export function saveBatchSession(session: BatchSession): void {
   }
 }
 
-const VALID_ENGINES = ['whisper', 'speechkit'];
+const VALID_ENGINES = ['whisper', 'gigaam', 'speechkit'];
 const VALID_MODELS = ['tiny', 'base', 'small', 'medium', 'large', 'large-v2', 'large-v3'];
 
 export function loadBatchSession(): BatchSession | null {

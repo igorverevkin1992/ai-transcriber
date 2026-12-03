@@ -5,6 +5,7 @@ import time
 
 from backend.config import (
     GEMINI_API_KEY,
+    GEMINI_JSON_MODE,
     GEMINI_MODEL,
     GEMINI_MODEL_SMART,
     GEMINI_TIMEOUT_SECONDS,
@@ -341,7 +342,17 @@ def gemini_health_check() -> tuple[bool, str | None]:
     return True, None
 
 
-def _gemini_call(prompt: str, model: str | None = None) -> str | None:
+def _gen_config(json_mode: bool) -> dict:
+    """Конфиг генерации Gemini. JSON-режим (``response_mime_type``) гарантирует
+    синтаксически валидный JSON — без преамбул и обрывков, которые раньше
+    приходилось выковыривать регулярками и которые роняли проход целиком."""
+    cfg: dict = {"temperature": 0.0}
+    if json_mode and GEMINI_JSON_MODE:
+        cfg["response_mime_type"] = "application/json"
+    return cfg
+
+
+def _gemini_call(prompt: str, model: str | None = None, json_mode: bool = False) -> str | None:
     """Вызов Gemini с ретраями на rate-limit/5xx. Общее ядро для полировки и
     классификации технических моментов.
 
@@ -386,7 +397,7 @@ def _gemini_call(prompt: str, model: str | None = None) -> str | None:
             response = _gemini_client.models.generate_content(
                 model=use_model,
                 contents=prompt,
-                config={"temperature": 0.0},
+                config=_gen_config(json_mode),
             )
             result = _clean_gemini_response(response.text)
             gemini_calls.labels(outcome="success").inc()
@@ -704,7 +715,7 @@ def gemini_infer_speaker_names(
     )
 
     try:
-        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART)
+        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART, json_mode=True)
     except GeminiPolishError:
         return None
     if not result:
@@ -765,7 +776,7 @@ def gemini_extract_passport(text: str) -> dict | None:
         f"Паспорт:\n{text[:_PASSPORT_MAX_CHARS]}"
     )
     try:
-        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART)
+        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART, json_mode=True)
     except GeminiPolishError:
         return None
     if not result:
@@ -994,7 +1005,7 @@ def correct_speaker_boundaries(
             + "\n".join(chunk_lines)
         )
         try:
-            result = _gemini_call(chunk_prompt, model=GEMINI_MODEL_SMART)
+            result = _gemini_call(chunk_prompt, model=GEMINI_MODEL_SMART, json_mode=True)
         except GeminiPolishError:
             failed_windows += 1
             continue
@@ -1186,7 +1197,7 @@ def _recheck_tail_questions(events: list[dict], speaker_labels: dict[str, str]) 
         "Никакого текста кроме JSON.\n\n" + "\n".join(blocks)
     )
     try:
-        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART)
+        result = _gemini_call(prompt, model=GEMINI_MODEL_SMART, json_mode=True)
     except GeminiPolishError:
         return events, 0
     if not result:
